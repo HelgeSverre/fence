@@ -36,8 +36,10 @@ describe("document layouts", () => {
       await focusEditor(window);
       await window.keyboard.press(`${MOD}+z`);
       await expectEditorText(window, "hello\n");
-      await window.keyboard.press("Meta+1");
-      await window.keyboard.press("Meta+1");
+      await window.keyboard.press("Meta+1"); // focus the file tree
+      await window.keyboard.press("Meta+1"); // a focused tree closes
+      await window.getByTestId("sidebar").waitFor({ state: "detached" });
+      await window.keyboard.press("Meta+1"); // and opens again
       await window.getByTestId("sidebar").waitFor();
       assert.equal(await window.evaluate(() => window.__editor === document.getElementById("veditor") && window.__preview === document.querySelector(".preview-content")), true);
     } finally { await fence.close(); }

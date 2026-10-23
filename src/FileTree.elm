@@ -11,6 +11,7 @@ module FileTree exposing
     , reveal
     , select
     , startCommand
+    , takesKeyboard
     , update
     , view
     )
@@ -66,6 +67,9 @@ type Msg
     | Activate
     | FocusFirst
     | FocusLast
+    | FocusActive
+    | FocusChanged Bool
+    | Escape
     | StartEdit EditMode (Maybe FilePath)
     | EditNameChanged String
     | CommitEdit
@@ -85,6 +89,9 @@ type OutCmd
     | CmdRename FilePath String
     | CmdTrash FilePath
     | CmdFocusEditInput
+    | CmdFocusActive FilePath
+    | CmdFocusDocument
+    | CmdOpenFocused FilePath
 
 
 init : Model
@@ -204,6 +211,25 @@ update msg model =
                     visiblePaths model
             in
             moveFocusTo (List.head (List.reverse paths)) model
+
+        FocusActive ->
+            -- The pointer hit the sidebar but not a row: hand the keyboard to
+            -- the tree so the arrow keys work right away, without moving the
+            -- selection or opening anything.
+            case activePath model of
+                Nothing ->
+                    ( model, [] )
+
+                Just path ->
+                    ( { model | focused = Just path }, [ CmdFocusActive path ] )
+
+        FocusChanged _ ->
+            -- The tree only reports that DOM focus entered or left the
+            -- sidebar; Main owns the flag the toggle shortcut reads.
+            ( model, [] )
+
+        Escape ->
+            ( model, [ CmdFocusDocument ] )
 
         StartEdit mode target ->
             case editParent mode target model of
@@ -484,8 +510,12 @@ ancestorsWithin root path =
         |> List.reverse
 
 
-{-| Move focus to the given path. For files, also select and read them.
-For directories, just move focus without opening.
+{-| Move focus to the given path. For files, also select them and ask for the
+document. For directories, just move focus without opening.
+
+The document is only *scheduled*: Main coalesces the request so holding an
+arrow key moves the cursor without parsing every document it passes over.
+
 -}
 moveFocusTo : Maybe FilePath -> Model -> ( Model, List OutCmd )
 moveFocusTo maybePath model =
@@ -499,7 +529,7 @@ moveFocusTo maybePath model =
 
             else
                 ( { model | focused = Just path, selected = Just path }
-                , [ CmdReadFile path ]
+                , [ CmdOpenFocused path ]
                 )
 
 
@@ -515,6 +545,76 @@ visiblePaths model =
 
         Just root ->
             flattenEntry model.expanded root
+
+
+{-| The row that should take keyboard focus: the keyboard cursor, else the
+open file, else the first visible row. This is the rule the ARIA tree pattern
+gives for where focus lands when a tree receives focus.
+-}
+activePath : Model -> Maybe FilePath
+activePath model =
+    let
+        visible =
+            visiblePaths model
+
+        rendered path =
+            if List.member path visible then
+                Just path
+
+            else
+                Nothing
+    in
+    case model.focused |> Maybe.andThen rendered of
+        Just path ->
+            Just path
+
+        Nothing ->
+            case model.selected |> Maybe.andThen rendered of
+                Just path ->
+                    Just path
+
+                Nothing ->
+                    List.head visible
+
+
+{-| Does this message only ever arrive when the tree holds the keyboard? The
+navigation keys and the row clicks do; the app-driven commands do not.
+-}
+takesKeyboard : Msg -> Bool
+takesKeyboard msg =
+    case msg of
+        Toggle _ ->
+            True
+
+        FileSelected _ ->
+            True
+
+        FocusUp ->
+            True
+
+        FocusDown ->
+            True
+
+        FocusLeft ->
+            True
+
+        FocusRight ->
+            True
+
+        FocusFirst ->
+            True
+
+        FocusLast ->
+            True
+
+        Activate ->
+            True
+
+        FocusActive ->
+            True
+
+        _ ->
+            False
 
 
 flattenEntry : Set FilePath -> FileEntry -> List FilePath
@@ -817,7 +917,21 @@ removeChild targetPath (FileEntry e) =
 
 view : Model -> Html Msg
 view model =
-    div [ class "sidebar", attribute "data-testid" "sidebar" ]
+    div
+        [ class "sidebar"
+        , attribute "data-testid" "sidebar"
+
+        -- Clicking the sidebar but not a row still hands the keyboard to the
+        -- tree, the way IntelliJ's Project view does, so the arrow keys work
+        -- straight away. A row click bubbles up here too, but by then the row
+        -- has already taken the focus, so focusing it again changes nothing.
+        , onClick FocusActive
+
+        -- The tree reports when DOM focus enters or leaves the panel, so the
+        -- toggle shortcut can tell "focused" from "merely visible".
+        , on "focusin" (D.succeed ( FocusChanged True ))
+        , on "focusout" (D.succeed ( FocusChanged False ))
+        ]
         [ div [ class "sidebar-header" ]
             [ span [ class "sidebar-title" ] [ text "Workspace" ] ]
         , div [ class "sidebar-content", id "sidebar-content" ]
@@ -867,6 +981,9 @@ treeKeyDecoder _ =
 
                     "End" ->
                         D.succeed ( FocusLast, True )
+
+                    "Escape" ->
+                        D.succeed ( Escape, True )
 
                     _ ->
                         D.fail "not a tree key"

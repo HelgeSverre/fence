@@ -41,7 +41,7 @@ allPaths model =
 suite : Test
 suite =
     describe "File tree"
-        [ stateSuite, keyboardSuite, fsEventSuite, editingSuite, revealSuite ]
+        [ stateSuite, keyboardSuite, focusSuite, fsEventSuite, editingSuite, revealSuite ]
 
 
 editingSuite : Test
@@ -302,11 +302,11 @@ keyboardSuite =
                     |> .expanded
                     |> Set.member "/notes/sub"
                     |> Expect.equal False
-        , test "ArrowDown into a file selects and reads it" <|
+        , test "ArrowDown into a file selects it and asks for the document" <|
             \_ ->
                 List.foldl (\msg model -> FileTree.update msg model |> Tuple.first) workspace [ FocusDown, FocusDown ]
                     |> FileTree.update FocusDown
-                    |> (\( model, cmds ) -> Expect.equal ( Just "/notes/a.md", [ CmdReadFile "/notes/a.md" ] ) ( model.selected, cmds ))
+                    |> (\( model, cmds ) -> Expect.equal ( Just "/notes/a.md", [ CmdOpenFocused "/notes/a.md" ] ) ( model.selected, cmds ))
         , test "Enter on a focused directory toggles it" <|
             \_ ->
                 List.foldl (\msg model -> FileTree.update msg model |> Tuple.first) workspace [ FocusDown, FocusDown ]
@@ -315,6 +315,37 @@ keyboardSuite =
                     |> .expanded
                     |> Set.member "/notes/sub"
                     |> Expect.equal True
+        ]
+
+
+focusSuite : Test
+focusSuite =
+    describe "focus"
+        [ test "FocusActive lands on the open file when the tree has no cursor" <|
+            \_ ->
+                FileTree.select "/notes/b.md" workspace
+                    |> (\m -> { m | focused = Nothing })
+                    |> FileTree.update FocusActive
+                    |> (\( model, cmds ) -> Expect.equal ( Just "/notes/b.md", [ CmdFocusActive "/notes/b.md" ] ) ( model.focused, cmds ))
+        , test "FocusActive keeps the cursor where it is" <|
+            \_ ->
+                FileTree.update FocusDown workspace
+                    |> (\( m, _ ) -> FileTree.update FocusActive m)
+                    |> (\( model, cmds ) -> Expect.equal ( Just "/notes", [ CmdFocusActive "/notes" ] ) ( model.focused, cmds ))
+        , test "FocusActive falls back to the first visible row" <|
+            \_ ->
+                FileTree.update FocusActive workspace
+                    |> (\( model, cmds ) -> Expect.equal ( Just "/notes", [ CmdFocusActive "/notes" ] ) ( model.focused, cmds ))
+        , test "FocusActive selects and opens nothing" <|
+            \_ ->
+                FileTree.update FocusActive workspace
+                    |> (\( model, cmds ) -> Expect.equal ( Nothing, [ CmdFocusActive "/notes" ] ) ( model.selected, cmds ))
+        , test "Escape hands the focus back to the document" <|
+            \_ ->
+                FileTree.update Escape workspace |> Tuple.second |> Expect.equal [ CmdFocusDocument ]
+        , test "FocusChanged leaves the tree state alone" <|
+            \_ ->
+                FileTree.update (FocusChanged True) workspace |> Expect.equal ( workspace, [] )
         ]
 
 

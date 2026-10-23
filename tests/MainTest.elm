@@ -149,13 +149,24 @@ bindingSuite =
                 [ cmd1, { key = "a", meta = False, ctrl = True, shift = True, alt = True } ]
                     |> List.map keyBindingLabel
                     |> Expect.equal [ "⌘1", "⌃⌥⇧A" ]
-        , test "the default shortcuts toggle the sidebars" <|
+        , test "the left sidebar shortcut focuses the tree before it closes it" <|
             \_ ->
                 let
-                    model =
-                        steps [ keyDown "1" True, keyDown "3" True ] fresh
+                    focused =
+                        step (keyDown "1" True) fresh
+
+                    closed =
+                        steps [ keyDown "1" True, keyDown "1" True ] fresh
                 in
-                Expect.equal ( False, True ) ( model.leftSidebarVisible, model.rightSidebarVisible )
+                Expect.all
+                    [ \_ -> focused.leftSidebarVisible |> Expect.equal True
+                    , \_ -> focused.sidebarFocused |> Expect.equal True
+                    , \_ -> closed.leftSidebarVisible |> Expect.equal False
+                    , \_ -> closed.sidebarFocused |> Expect.equal False
+                    ]
+                    ()
+        , test "the default shortcut toggles the right sidebar" <|
+            \_ -> (step (keyDown "3" True) fresh).rightSidebarVisible |> Expect.equal True
         , test "the shortcut without its modifier does nothing" <|
             \_ -> (step (keyDown "1" False) fresh).leftSidebarVisible |> Expect.equal True
         , test "Escape closes the settings dropdown" <|

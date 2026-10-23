@@ -97,6 +97,8 @@ type alias Model =
     , debounceGeneration : Int
     , recoveryGeneration : Int
     , navigationBusy : Bool
+    , treeRead : Maybe FilePath -- the document the tree asked for and has not received
+    , treeBurst : Bool -- the tree has already opened a document for this run of moves
     , pendingExport : Maybe String
     , savingContent : Maybe String
     , reloadGeneration : Int
@@ -115,6 +117,7 @@ type alias Model =
     , windowWidth : Float
     , outline : List Markdown.OutlineEntry
     , leftSidebarVisible : Bool
+    , sidebarFocused : Bool
     , rightSidebarVisible : Bool
     , rightSidebarFraction : Float
     , outlineMaxLevel : Int
@@ -156,6 +159,7 @@ type Msg
     | DebouncedParse Int
     | ParseStep Int
     | Frame
+    | TreeOpenDue FilePath
     | RecoveryDraftDue Int
     | ToggleSettings
     | SetLayoutMode LayoutMode
@@ -278,6 +282,8 @@ init flagsValue =
       , debounceGeneration = 0
       , recoveryGeneration = 0
       , navigationBusy = False
+      , treeRead = Nothing
+      , treeBurst = False
       , pendingExport = Nothing
       , savingContent = Nothing
       , reloadGeneration = 0
@@ -296,6 +302,7 @@ init flagsValue =
       , windowWidth = flag "windowWidth" D.float defaultWindowWidth
       , outline = []
       , leftSidebarVisible = flag "leftSidebarVisible" D.bool True
+      , sidebarFocused = False
       , rightSidebarVisible = flag "rightSidebarVisible" D.bool False
       , rightSidebarFraction = flag "rightSidebarFraction" D.float Splits.defaultRightSidebarFraction
       , outlineMaxLevel =
@@ -485,11 +492,43 @@ update msg model =
             ( { model | windowWidth = toFloat w }, Cmd.none )
 
         ToggleLeftSidebar ->
+            -- IntelliJ and Token treat the shortcut as a focus command first:
+            -- a hidden sidebar opens and takes the keyboard, a visible one
+            -- takes the keyboard too, and only a sidebar that already holds
+            -- it closes again, handing the keyboard back to the editor.
             let
+                closing =
+                    model.leftSidebarVisible && model.sidebarFocused
+
                 newModel =
-                    { model | leftSidebarVisible = not model.leftSidebarVisible }
+                    { model | leftSidebarVisible = not closing }
+
+                saveCmd =
+                    if newModel.leftSidebarVisible == model.leftSidebarVisible then
+                        Cmd.none
+
+                    else
+                        saveSplitsCmd newModel
             in
-            ( newModel, saveSplitsCmd newModel )
+            if closing then
+                ( { newModel | sidebarFocused = False }
+                , Cmd.batch
+                    [ saveCmd
+                    , command "focusElement" [ ( "id", E.string (documentFocusId newModel) ) ]
+                    ]
+                )
+
+            else
+                let
+                    ( newTree, outCmds ) =
+                        FileTree.update FileTree.FocusActive newModel.fileTree
+                in
+                ( { newModel | fileTree = newTree, sidebarFocused = True }
+                , Cmd.batch
+                    [ saveCmd
+                    , outCmdsToPortCmds newModel outCmds
+                    ]
+                )
 
         ToggleRightSidebar ->
             let
@@ -576,6 +615,19 @@ update msg model =
             ( { model
                 | palette = palette
                 , focusNextOpen = opensDocument || model.focusNextOpen
+                , treeRead =
+                    -- An open from the palette supersedes a tree read in flight.
+                    if opensDocument then
+                        Nothing
+
+                    else
+                        model.treeRead
+                , treeBurst =
+                    if opensDocument then
+                        False
+
+                    else
+                        model.treeBurst
                 , pendingSearchQuery =
                     if opensDocument then
                         Palette.query model.palette
@@ -651,7 +703,7 @@ update msg model =
                         ( model, Cmd.none )
 
                     else
-                        ( { model | historyPos = target, navigating = True }
+                        ( { model | historyPos = target, navigating = True, treeRead = Nothing, treeBurst = False }
                         , command "readFile" [ ( "path", E.string path ) ]
                         )
 
@@ -677,9 +729,64 @@ update msg model =
 
                         Nothing ->
                             Cmd.none
+
+                -- The tree reports DOM focus entering and leaving the panel;
+                -- Main owns the flag the toggle shortcut reads. A click in
+                -- the sidebar hands the keyboard to the tree, and the DOM
+                -- focus event only confirms that a frame later, so record it
+                -- straight away. The navigation keys and the row clicks only
+                -- ever arrive when the tree holds the keyboard, so they
+                -- prove it too.
+                sidebarFocused =
+                    case subMsg of
+                        FileTree.FocusChanged hasFocus ->
+                            hasFocus
+
+                        _ ->
+                            if FileTree.takesKeyboard subMsg then
+                                True
+
+                            else
+                                model.sidebarFocused
+
+                -- Where the tree's cursor points after this message. While
+                -- the cursor is here, a response for any other document is a
+                -- straggler: rendering it would burn a parse and drag the
+                -- cursor back to a row the user has already left.
+                treeRead =
+                    if FileTree.takesKeyboard subMsg then
+                        newTree.focused
+
+                    else
+                        model.treeRead
+
+                -- From here on the tree is mid-run: further moves coalesce
+                -- until the document that lands is opened. A click is a
+                -- deliberate pick, so it ends any run.
+                treeBurst =
+                    outCmds
+                        |> List.foldl
+                            (\c acc ->
+                                case c of
+                                    FileTree.CmdOpenFocused _ ->
+                                        Just True
+
+                                    FileTree.CmdReadFile _ ->
+                                        Just False
+
+                                    _ ->
+                                        acc
+                            )
+                            Nothing
+                        |> Maybe.withDefault model.treeBurst
             in
-            ( { model | fileTree = newTree }
-            , Cmd.batch [ outCmdsToPortCmds outCmds, focusCmd ]
+            ( { model
+                | fileTree = newTree
+                , sidebarFocused = sidebarFocused
+                , treeRead = treeRead
+                , treeBurst = treeBurst
+              }
+            , Cmd.batch [ outCmdsToPortCmds model outCmds, focusCmd ]
             )
 
         EditorMsg subMsg ->
@@ -701,6 +808,23 @@ update msg model =
 
             else
                 ( model, Cmd.none )
+
+        TreeOpenDue path ->
+            -- The coalescer ran out of presses. If the cursor stayed on the row
+            -- it was scheduled for, this run of moves is over: open it, unless
+            -- it is already the document on screen.
+            if model.fileTree.focused /= Just path then
+                -- The cursor moved on; a later timer is responsible for it.
+                ( model, Cmd.none )
+
+            else if model.editor.filePath == Just path then
+                -- Already on screen: this run of moves is over.
+                ( { model | treeBurst = False }, Cmd.none )
+
+            else
+                ( { model | treeRead = Just path, treeBurst = False }
+                , outCmdToCommand model (FileTree.CmdReadFile path)
+                )
 
         Frame ->
             if model.framePainted then
@@ -1151,6 +1275,33 @@ continueParse budget progress model =
     )
 
 
+{-| How long the tree waits after the cursor stops moving before it asks for
+the document.
+
+The first move of a run opens immediately, so a single press stays instant.
+Once the cursor keeps moving, each later open waits this long and is
+superseded by the next press, so holding an arrow key only ever reads and
+parses the document it lands on.
+-}
+treeOpenDelay : Float
+treeOpenDelay =
+    120
+
+
+{-| Is this document one the tree asked for and then moved its cursor away
+from? Rendering it would burn a parse and drag the cursor back to a row the
+user has already left.
+-}
+staleTreeRead : Model -> FilePath -> Bool
+staleTreeRead model path =
+    case model.treeRead of
+        Just pending ->
+            pending /= path
+
+        Nothing ->
+            False
+
+
 {-| Characters of uncached source parsed before the first paint. -}
 firstParseBudget : Int
 firstParseBudget =
@@ -1207,7 +1358,7 @@ handlePortMessage tag value model =
                 Ok ( path, entries ) ->
                     ( { model | fileTree = FileTree.handleFolderOpened path entries model.fileTree }
                       -- The root starts expanded, so watch it like Toggle would.
-                    , outCmdsToPortCmds [ FileTree.CmdWatchDir path ]
+                    , outCmdsToPortCmds model [ FileTree.CmdWatchDir path ]
                     )
 
                 Err _ ->
@@ -1222,7 +1373,7 @@ handlePortMessage tag value model =
                     in
                     ( { model | fileTree = tree }
                     , Cmd.batch
-                        [ outCmdsToPortCmds treeCmds
+                        [ outCmdsToPortCmds model treeCmds
                         , case ( model.fileTree.pendingReveal, tree.pendingReveal ) of
                             ( Just target, Nothing ) ->
                                 revealScrollCmd target
@@ -1319,81 +1470,91 @@ handlePortMessage tag value model =
         "fileContent" ->
             case D.decodeValue fileContentDecoder value of
                 Ok file ->
-                    let
-                        newEditor =
-                            Editor.setContent file.path file.content file.revision file.dirty model.editor
-                                |> (case file.line of
-                                        Just line ->
-                                            Editor.gotoLine line
+                    if staleTreeRead model file.path then
+                        -- The tree asked for this document and has since moved
+                        -- its cursor elsewhere. Rendering it would burn a full
+                        -- parse and drag the cursor back, so drop it and stop
+                        -- waiting: the document the cursor wants will answer
+                        -- for itself.
+                        ( { model | treeRead = Nothing }, Cmd.none )
 
-                                        Nothing ->
-                                            identity
-                                   )
+                    else
+                        let
+                            newEditor =
+                                Editor.setContent file.path file.content file.revision file.dirty model.editor
+                                    |> (case file.line of
+                                            Just line ->
+                                                Editor.gotoLine line
 
-                        gen =
-                            model.debounceGeneration + 1
+                                            Nothing ->
+                                                identity
+                                       )
 
-                        revealOpened =
-                            model.preferences.revealInSidebar || model.revealNextOpen
+                            gen =
+                                model.debounceGeneration + 1
 
-                        ( tree, treeCmds ) =
-                            if revealOpened then
-                                FileTree.reveal file.path model.fileTree
+                            revealOpened =
+                                model.preferences.revealInSidebar || model.revealNextOpen
 
-                            else
-                                ( FileTree.select file.path model.fileTree, [] )
+                            ( tree, treeCmds ) =
+                                if revealOpened then
+                                    FileTree.reveal file.path model.fileTree
 
-                        ( parsedModel, parseCmd ) =
-                            startParse Markdown.emptyCache
-                                { model
-                                    | editor = newEditor
-                                    , fileTree = tree
-                                    , debounceGeneration = gen
-                                    , pendingSearchLine = file.line
-                                }
-                    in
-                    ( { parsedModel
-                        | closeAfterSave = False
-                        , savingContent = Nothing
-                        , pendingReload = Nothing
-                        , history =
-                            if model.navigating then
-                                model.history
+                                else
+                                    ( FileTree.select file.path model.fileTree, [] )
 
-                            else
-                                file.path :: List.filter ((/=) file.path) model.history |> List.take historyLimit
-                        , historyPos =
-                            if model.navigating then
-                                model.historyPos
+                            ( parsedModel, parseCmd ) =
+                                startParse Markdown.emptyCache
+                                    { model
+                                        | editor = newEditor
+                                        , fileTree = tree
+                                        , debounceGeneration = gen
+                                        , pendingSearchLine = file.line
+                                    }
+                        in
+                        ( { parsedModel
+                            | closeAfterSave = False
+                            , savingContent = Nothing
+                            , pendingReload = Nothing
+                            , history =
+                                if model.navigating then
+                                    model.history
 
-                            else
-                                0
-                        , navigating = False
-                        , focusNextOpen = False
-                        , revealNextOpen = False
-                      }
-                    , Cmd.batch
-                        [ setTitleCmd newEditor
-                        , sessionCmd newEditor
-                        , setDirtyCmd file.dirty
-                        , parseCmd
-                        , outCmdsToPortCmds treeCmds
-                        , if revealOpened then
-                            revealScrollCmd file.path
+                                else
+                                    file.path :: List.filter ((/=) file.path) model.history |> List.take historyLimit
+                            , historyPos =
+                                if model.navigating then
+                                    model.historyPos
 
-                          else
-                            Cmd.none
+                                else
+                                    0
+                            , navigating = False
+                            , focusNextOpen = False
+                            , revealNextOpen = False
+                            , treeRead = Nothing
+                          }
+                        , Cmd.batch
+                            [ setTitleCmd newEditor
+                            , sessionCmd newEditor
+                            , setDirtyCmd file.dirty
+                            , parseCmd
+                            , outCmdsToPortCmds model treeCmds
+                            , if revealOpened then
+                                revealScrollCmd file.path
 
-                        -- Match the browser viewport to the new virtual rows,
-                        -- including ordinary file opens while scrolled down.
-                        , if model.focusNextOpen then
-                            command "focusDocument" [ ( "id", E.string (documentFocusId model) ) ]
+                              else
+                                Cmd.none
 
-                          else
-                            Cmd.none
-                        , ignoreResult (Browser.Dom.setViewportOf "veditor" newEditor.scrollLeft newEditor.scrollTop)
-                        ]
-                    )
+                            -- Match the browser viewport to the new virtual rows,
+                            -- including ordinary file opens while scrolled down.
+                            , if model.focusNextOpen then
+                                command "focusDocument" [ ( "id", E.string (documentFocusId model) ) ]
+
+                              else
+                                Cmd.none
+                            , ignoreResult (Browser.Dom.setViewportOf "veditor" newEditor.scrollLeft newEditor.scrollTop)
+                            ]
+                        )
 
                 Err _ ->
                     ( model, Cmd.none )
@@ -1581,7 +1742,7 @@ handlePortMessage tag value model =
                         ( newTree, outCmds ) =
                             FileTree.startCommand name path model.fileTree
                     in
-                    ( { model | fileTree = newTree }, outCmdsToPortCmds outCmds )
+                    ( { model | fileTree = newTree }, outCmdsToPortCmds model outCmds )
 
                 Err _ ->
                     ( model, Cmd.none )
@@ -1638,6 +1799,10 @@ handlePortMessage tag value model =
                         |> Result.toMaybe
                 , closeAfterSave = False
                 , savingContent = Nothing
+
+                -- A read that failed never answers, so stop waiting for it.
+                , treeRead = Nothing
+                , treeBurst = False
               }
             , Cmd.none
             )
@@ -1801,13 +1966,13 @@ isModifierKey key =
 -- PORT COMMAND HELPERS
 
 
-outCmdsToPortCmds : List FileTree.OutCmd -> Cmd Msg
-outCmdsToPortCmds cmds =
-    Cmd.batch (List.map outCmdToCommand cmds)
+outCmdsToPortCmds : Model -> List FileTree.OutCmd -> Cmd Msg
+outCmdsToPortCmds model cmds =
+    Cmd.batch (List.map (outCmdToCommand model) cmds)
 
 
-outCmdToCommand : FileTree.OutCmd -> Cmd Msg
-outCmdToCommand cmd =
+outCmdToCommand : Model -> FileTree.OutCmd -> Cmd Msg
+outCmdToCommand model cmd =
     let
         forPath tag path =
             command tag [ ( "path", E.string path ) ]
@@ -1842,6 +2007,32 @@ outCmdToCommand cmd =
 
         FileTree.CmdFocusEditInput ->
             focusSilently treeEditInputId
+
+        FileTree.CmdFocusActive path ->
+            focusSilently (treeItemId path)
+
+        FileTree.CmdFocusDocument ->
+            command "focusDocument" [ ( "id", E.string (documentFocusId model) ) ]
+
+        FileTree.CmdOpenFocused path ->
+            let
+                openNow =
+                    if model.treeBurst then
+                        -- The cursor is on the move: wait for it to settle so
+                        -- only the document it lands on is read and parsed.
+                        Cmd.none
+
+                    else
+                        -- First move of a run: open straight away, so a single
+                        -- press feels instant and only a held key coalesces.
+                        outCmdToCommand model (FileTree.CmdReadFile path)
+            in
+            -- Always schedule the settle check. It opens the document when the
+            -- run ends, and otherwise just marks the run as over.
+            Cmd.batch
+                [ openNow
+                , Task.perform (\_ -> TreeOpenDue path) (Process.sleep treeOpenDelay)
+                ]
 
 
 

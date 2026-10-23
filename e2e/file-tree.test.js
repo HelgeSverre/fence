@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const { test, describe } = require("node:test");
-const { launchFence, waitForEditorValue, waitForPath, sendFromElm } = require("./helpers");
+const { launchFence, waitForEditorValue, waitForPath, sendFromElm, MOD } = require("./helpers");
 
 const treeCommand = (app, command, target = null) => sendFromElm(app, { tag: "treeCommand", command, path: target });
 
@@ -59,6 +59,145 @@ describe("file tree", () => {
       await window.keyboard.press("ArrowUp");
       await window.keyboard.press("Enter");
       await waitForEditorValue(window, "# A\n");
+    } finally {
+      await fence.close();
+    }
+  });
+
+  test("clicking the sidebar background hands the keyboard to the file tree", async () => {
+    const fence = await launchFence({ files, open: "a.md" });
+    try {
+      const { window } = fence;
+      // The click lands on the panel, not on a row.
+      await window.getByTestId("sidebar").locator(".sidebar-title").click();
+      await window.waitForFunction(() => document.activeElement?.classList.contains("file-tree-item"));
+      // The tree owns the keyboard, so the arrow keys navigate from there.
+      await window.keyboard.press("ArrowDown");
+      await waitForEditorValue(window, "# B\n");
+    } finally {
+      await fence.close();
+    }
+  });
+
+  test("the toggle shortcut puts the keyboard in the file tree", async () => {
+    const fence = await launchFence({ files, open: "a.md" });
+    try {
+      const { window } = fence;
+      // The sidebar is open but the keyboard is in the editor: one press
+      // hands it to the tree instead of closing the sidebar.
+      await window.keyboard.press(`${MOD}+1`);
+      await window.getByTestId("sidebar").waitFor();
+      await window.waitForFunction(() => document.activeElement?.classList.contains("file-tree-item"));
+    } finally {
+      await fence.close();
+    }
+  });
+
+  test("the toggle shortcut opens a hidden sidebar with the keyboard in the tree", async () => {
+    const fence = await launchFence({ files, open: "a.md" });
+    try {
+      const { window } = fence;
+      await window.getByTestId("tree-file").filter({ hasText: "a.md" }).click();
+      await window.waitForFunction(() => document.activeElement?.classList.contains("file-tree-item"));
+      await window.keyboard.press(`${MOD}+1`);
+      await window.getByTestId("sidebar").waitFor({ state: "detached" });
+      // Showing it again puts the keyboard straight into the tree.
+      await window.keyboard.press(`${MOD}+1`);
+      await window.getByTestId("sidebar").waitFor({ state: "attached" });
+      await window.waitForFunction(() => document.activeElement?.classList.contains("file-tree-item"));
+    } finally {
+      await fence.close();
+    }
+  });
+
+  test("the toggle shortcut closes a focused sidebar and returns the keyboard to the editor", async () => {
+    const fence = await launchFence({ files, open: "a.md" });
+    try {
+      const { window } = fence;
+      await window.getByTestId("tree-file").filter({ hasText: "a.md" }).click();
+      await window.waitForFunction(() => document.activeElement?.classList.contains("file-tree-item"));
+      await window.keyboard.press(`${MOD}+1`);
+      await window.getByTestId("sidebar").waitFor({ state: "detached" });
+      await window.waitForFunction(() => document.activeElement?.id === "veditor-input");
+    } finally {
+      await fence.close();
+    }
+  });
+
+  test("Escape in the file tree returns the keyboard to the editor", async () => {
+    const fence = await launchFence({ files, open: "a.md" });
+    try {
+      const { window } = fence;
+      await window.getByTestId("tree-file").filter({ hasText: "a.md" }).click();
+      await window.waitForFunction(() => document.activeElement?.classList.contains("file-tree-item"));
+      await window.keyboard.press("Escape");
+      await window.waitForFunction(() => document.activeElement?.id === "veditor-input");
+    } finally {
+      await fence.close();
+    }
+  });
+
+  test("holding the arrow key only loads the document it lands on", async () => {
+    const many = { "a.md": "# A\n", "b.md": "# B\n", "c.md": "# C\n", "d.md": "# D\n", "e.md": "# E\n" };
+    const fence = await launchFence({ files: many, open: "a.md" });
+    try {
+      const { window } = fence;
+      // Click a neighbour first: that leaves the tree with the keyboard and a
+      // document that has fully settled, so the presses below are the only
+      // thing in flight.
+      await window.getByTestId("tree-file").filter({ hasText: "b.md" }).click();
+      await waitForEditorValue(window, "# B\n");
+      await window.evaluate(() => {
+        window.__applied = [];
+        const title = document.querySelector("[data-testid=titlebar-filename]");
+        new MutationObserver(() => {
+          if (title.textContent) window.__applied.push(title.textContent);
+        }).observe(title, { childList: true, characterData: true, subtree: true });
+      });
+      // Three presses inside one coalescing window: the cursor moves on every
+      // one, but only the row it lands on is read and parsed.
+      await window.keyboard.press("ArrowDown");
+      await window.keyboard.press("ArrowDown");
+      await window.keyboard.press("ArrowDown");
+      await waitForEditorValue(window, "# E\n");
+      const applied = await window.evaluate(() => window.__applied);
+      assert.equal(applied.at(-1), "e.md", "the row the cursor lands on must be the one shown");
+      assert.ok(applied.length <= 2, `expected the presses to coalesce, but ${applied.length} documents were opened`);
+    } finally {
+      await fence.close();
+    }
+  });
+
+  test("a single press still opens the focused file", async () => {
+    const many = { "a.md": "# A\n", "b.md": "# B\n", "c.md": "# C\n", "d.md": "# D\n", "e.md": "# E\n" };
+    const fence = await launchFence({ files: many, open: "a.md" });
+    try {
+      const { window } = fence;
+      await window.getByTestId("tree-file").filter({ hasText: "b.md" }).click();
+      await waitForEditorValue(window, "# B\n");
+      await window.keyboard.press("ArrowDown");
+      await waitForEditorValue(window, "# C\n");
+    } finally {
+      await fence.close();
+    }
+  });
+
+  test("a response that lands after the cursor moved on does not drag it back", async () => {
+    const many = { "a.md": "# A\n", "b.md": "# B\n", "c.md": "# C\n", "d.md": "# D\n" };
+    const fence = await launchFence({ files: many, open: "a.md" });
+    try {
+      const { window } = fence;
+      // Click b.md and press ArrowDown without waiting for b.md's read to come
+      // back. The late response for b.md must not pull the cursor back off
+      // c.md, and c.md must still load.
+      await window.getByTestId("tree-file").filter({ hasText: "b.md" }).click();
+      await window.keyboard.press("ArrowDown");
+      await waitForEditorValue(window, "# C\n");
+      const focused = await window.evaluate(() => document.querySelector(".file-tree-item[tabindex='0']")?.dataset?.path?.split("/").pop());
+      assert.equal(focused, "c.md", "the cursor must stay on the row the arrow moved it to");
+      // And it keeps working from there.
+      await window.keyboard.press("ArrowDown");
+      await waitForEditorValue(window, "# D\n");
     } finally {
       await fence.close();
     }

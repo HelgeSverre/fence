@@ -6,6 +6,23 @@ Notable changes to Fence. Dates are release dates; versions follow
 
 ## [Unreleased]
 
+### Changed
+
+- Arrow-key navigation in the file tree no longer opens every document it
+  passes over: the first move opens immediately, and while the cursor keeps
+  moving each open waits and is superseded, so holding an arrow key reads and
+  parses only the document it lands on.
+- A document that arrives after the tree cursor has moved on is dropped
+  instead of being rendered, so a slow read can no longer drag the cursor back
+  to the row it was opened from.
+- Clicking anywhere in the sidebar hands the keyboard to the file tree, so the
+  arrow keys work straight away.
+- The sidebar toggle shortcut is a focus command first: it hands the keyboard
+  to the file tree, opening the sidebar if it was hidden. A tree that already
+  holds the keyboard closes on the next press, which returns the keyboard to
+  the editor.
+- Escape in the file tree returns the keyboard to the editor.
+
 ## [0.8.0] — 2026-10-21
 
 ### Added

@@ -102,12 +102,18 @@ describe("settings and layout", () => {
     }
   });
 
-  test("the sidebar toggle shortcut hides and shows the file tree", async () => {
+  test("the sidebar toggle shortcut focuses the tree, then hides and shows it", async () => {
     const fence = await launchFence();
     try {
       const { window } = fence;
       await window.getByTestId("sidebar").waitFor();
+      // The shortcut is a focus command first: it hands the keyboard to the
+      // tree rather than closing a sidebar that does not hold it yet.
       await window.keyboard.press("Meta+1"); // default left-sidebar toggle
+      await window.waitForFunction(() => document.activeElement?.classList.contains("file-tree-item"));
+      await window.getByTestId("sidebar").waitFor();
+      // A tree that holds the keyboard closes on the next press.
+      await window.keyboard.press("Meta+1");
       await window.getByTestId("sidebar").waitFor({ state: "detached" });
       await window.keyboard.press("Meta+1");
       await window.getByTestId("sidebar").waitFor();

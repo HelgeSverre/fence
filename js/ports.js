@@ -21,6 +21,15 @@ export function wirePorts(app, initialState = {}) {
           document.getElementById(data.id)?.focus({ preventScroll: true });
         }));
         return;
+      } else if (data.tag === "focusElement") {
+        // Same as focusDocument but lands on the next frame, so it cannot
+        // overtake a focus that was asked for later. Used when a pane that
+        // held the keyboard goes away: the keyboard goes back to the
+        // document, but only if nothing has claimed it since.
+        requestAnimationFrame(() => {
+          document.getElementById(data.id)?.focus({ preventScroll: true });
+        });
+        return;
       } else if (data.tag === "navigateSearchPreview") {
         previewFind.navigate(data);
         return;

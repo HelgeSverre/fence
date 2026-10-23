@@ -8,6 +8,8 @@ Notable changes to Fence. Dates are release dates; versions follow
 
 ### Changed
 
+- Word, line and character counts are gathered in slices between frames, so a
+  large document no longer stalls for tens of milliseconds when it opens.
 - Arrow-key navigation in the file tree no longer opens every document it
   passes over: the first move opens immediately, and while the cursor keeps
   moving each open waits and is superseded, so holding an arrow key reads and

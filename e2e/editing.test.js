@@ -210,6 +210,26 @@ describe("editing and saving", () => {
 });
 
 
+test("the word, line and character counts match the document", async () => {
+  // Large enough that the count is spread over several frames, and it ends
+  // with a newline so the last line is blank.
+  const paragraph = "alpha beta gamma delta epsilon zeta eta theta\n";
+  const content = Array.from({ length: 4000 }, () => paragraph).join("");
+  const fence = await launchFence({ files: { "note.md": content }, open: "note.md" });
+  try {
+    const { window } = fence;
+    const expected = `${4000 * 8} words · ${4001} lines · ${content.length} characters`;
+    await window.waitForFunction(
+      (want) => document.querySelector("[data-testid=word-count]")?.textContent === want,
+      expected,
+      { timeout: 15000 },
+    );
+  } finally {
+    await fence.close();
+  }
+});
+
+
 async function editorViewport(window) {
   return window.evaluate(() => {
     const editor = document.querySelector(".veditor");

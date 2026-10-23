@@ -138,6 +138,7 @@ type alias Model =
     , historyPos : Int
     , navigating : Bool -- this open came from the history, so do not record it
     , counts : Counts
+    , countsScan : Maybe CountsScan
 
     -- the (source line, anchor id) pairs the preview's scroll is mapped
     -- through, and the measured pair the editor is currently between
@@ -150,6 +151,16 @@ type alias Counts =
     { words : Int, characters : Int, lines : Int }
 
 
+{-| A word count that walks the editor's lines a few thousand at a time.
+`String.words` over a whole large document allocates a list of every token,
+which is far too much to do in one frame while opening a file.
+-}
+type alias CountsScan =
+    { index : Int
+    , words : Int
+    }
+
+
 type Msg
     = FileTreeMsg FileTree.Msg
     | EditorMsg Editor.Msg
@@ -160,6 +171,7 @@ type Msg
     | ParseStep Int
     | Frame
     | TreeOpenDue FilePath
+    | CountsStep Int
     | RecoveryDraftDue Int
     | ToggleSettings
     | SetLayoutMode LayoutMode
@@ -323,6 +335,7 @@ init flagsValue =
       , historyPos = 0
       , navigating = False
       , counts = emptyCounts
+      , countsScan = Nothing
       , headingAnchors = []
       , syncPoints = []
       }
@@ -809,6 +822,54 @@ update msg model =
             else
                 ( model, Cmd.none )
 
+        CountsStep gen ->
+            case model.countsScan of
+                Just scan ->
+                    if gen /= model.debounceGeneration then
+                        ( { model | countsScan = Nothing }, Cmd.none )
+
+                    else
+                        let
+                            lines =
+                                model.editor.lines
+
+                            total =
+                                Array.length lines
+
+                            ( nextIndex, words ) =
+                                scanWords countsStepBudget scan total lines
+
+                            done =
+                                nextIndex >= total
+                        in
+                        ( { model
+                            | countsScan =
+                                if done then
+                                    Nothing
+
+                                else
+                                    Just { index = nextIndex, words = words }
+                            , counts =
+                                if done then
+                                    let
+                                        settled =
+                                            provisionalCounts model
+                                    in
+                                    { settled | words = words }
+
+                                else
+                                    model.counts
+                          }
+                        , if done then
+                            Cmd.none
+
+                          else
+                            Task.perform (\_ -> CountsStep gen) (Process.sleep 0)
+                        )
+
+                Nothing ->
+                    ( model, Cmd.none )
+
         TreeOpenDue path ->
             -- The coalescer ran out of presses. If the cursor stayed on the row
             -- it was scheduled for, this run of moves is over: open it, unless
@@ -974,15 +1035,58 @@ emptyCounts =
     { words = 0, characters = 0, lines = 0 }
 
 
-{-| Words, characters and lines, counted once per debounced parse rather than
-per keystroke: `String.words` over a large document is not free.
+{-| Characters and lines are free, so they are right from the first frame. The
+word count has to scan the whole document, so it waits for the parse to
+finish and rides along with the frame that completes it.
 -}
-countsFor : String -> Counts
-countsFor content =
-    { words = List.length (String.words content)
-    , characters = String.length content
-    , lines = List.length (String.lines content)
+provisionalCounts : Model -> Counts
+provisionalCounts model =
+    { words = model.counts.words
+    , characters = String.length model.editor.content
+    , lines = Array.length model.editor.lines
     }
+
+
+{-| Lines scanned per frame while counting words. A line here is a few dozen
+characters, so this stays comfortably inside a frame.
+-}
+countsStepBudget : Int
+countsStepBudget =
+    2000
+
+
+{-| Count words over `budget` more lines. Splitting on newlines is safe: a word
+never spans one, so the per-line totals add up to the document's.
+-}
+scanWords : Int -> CountsScan -> Int -> Array.Array String -> ( Int, Int )
+scanWords budget scan total lines =
+    scanLines budget scan.index scan.words total lines
+
+
+scanLines : Int -> Int -> Int -> Int -> Array.Array String -> ( Int, Int )
+scanLines budget index words total lines =
+    if budget <= 0 || index >= total then
+        ( index, words )
+
+    else
+        let
+            line =
+                Array.get index lines |> Maybe.withDefault ""
+        in
+        scanLines (budget - 1) (index + 1) (words + wordsIn line) total lines
+
+
+{-| `String.words` reports a single empty word for a blank line, which would
+inflate the total by one per blank line in the document.
+-}
+wordsIn : String -> Int
+wordsIn line =
+    case String.words line of
+        [ "" ] ->
+            0
+
+        found ->
+            List.length found
 
 
 {-| How many recently opened files back/forward can reach. -}
@@ -1214,8 +1318,21 @@ startParse previous model =
     let
         ( progress, frontmatter ) =
             Markdown.begin previous { path = model.editor.filePath, version = model.debounceGeneration } model.editor.content
+
+        ( parsed, parseCmd ) =
+            continueParse firstParseBudget progress
+                { model
+                    | frontmatter = frontmatter
+                    , counts = provisionalCounts model
+                    , countsScan = Just { index = 0, words = 0 }
+                }
     in
-    continueParse firstParseBudget progress { model | frontmatter = frontmatter, counts = countsFor model.editor.content }
+    ( parsed
+    , Cmd.batch
+        [ parseCmd
+        , Task.perform (\_ -> CountsStep model.debounceGeneration) (Process.sleep 0)
+        ]
+    )
 
 
 continueParse : Int -> Markdown.Progress Msg -> Model -> ( Model, Cmd Msg )
